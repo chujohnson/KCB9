@@ -3,13 +3,44 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 
-// Server Configuration
-const PORT = 3000;
+// Server Configuration - Optimized for Render
+const PORT = process.env.PORT || 3000;
 const MAX_PLAYERS = 4;
+const PING_INTERVAL = 15000; // 15 seconds - more aggressive for Render
+const CLIENT_TIMEOUT = 45000; // 45 seconds - aggressive timeout detection
+const RECONNECT_TIMEOUT = 90000; // 90 seconds - longer grace period
+const HEARTBEAT_INTERVAL = 10000; // 10 seconds - client heartbeat
 
-// ========================================
-// COMPLETE KING CHU BRIDGE GAME LOGIC
-// ========================================
+// Game state and player tracking
+let gameState = {
+    players: [],
+    gameStarted: false,
+    hostId: null,
+    phase: 'waiting',
+    round: 1,
+    currentPlayer: 0,
+    biddingStartPlayer: 0,
+    roundStartPlayer: 0,
+    trump: null,
+    dynamicTrump: null,
+    currentTrick: [],
+    leadSuit: null,
+    playerHands: {},
+    scores: {},
+    bids: {},
+    tricksWon: {},
+    trickHistory: [],
+    trickWinnerIndex: null,
+    trickCountdown: 0,
+    chatMessages: [],
+    dealing: false,
+    completingTrick: false,
+    completingRound: false
+};
+
+const clients = new Map();
+const disconnectedPlayers = new Map();
+const clientLastSeen = new Map(); // Track last activity
 
 // Game Rules Engine
 const GAME_RULES = {
@@ -17,10 +48,10 @@ const GAME_RULES = {
     
     calculateScore: function(bid, tricksWon) {
         if (bid === tricksWon) {
-            return 10 + (bid * bid);  // Exact: 10 + bid²
+            return 10 + (bid * bid);
         } else {
             const difference = Math.abs(bid - tricksWon);
-            return -(difference * difference);  // Miss: -(difference)²
+            return -(difference * difference);
         }
     },
     
@@ -36,17 +67,17 @@ const GAME_RULES = {
     },
     
     isCardPlayable: function(card, playerHand, leadSuit) {
-        if (!leadSuit) return true; // First card of trick
-        if (card.suit === leadSuit) return true; // Following suit
+        if (!leadSuit) return true;
+        if (card.suit === leadSuit) return true;
         
         const hasLeadSuit = playerHand.some(c => c.suit === leadSuit);
-        return !hasLeadSuit; // Can play any card if can't follow suit
+        return !hasLeadSuit;
     }
 };
 
 // Card System
 const CARD_SYSTEM = {
-    suits: ['\u2660', '\u2665', '\u2666', '\u2663'], // ♠♥♦♣
+    suits: ['\u2660', '\u2665', '\u2666', '\u2663'],
     values: ['2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K', 'A'],
     
     createDeck: function() {
@@ -117,38 +148,21 @@ const TRICK_SYSTEM = {
     }
 };
 
-// Complete Game State
-let gameState = {
-    players: [],
-    gameStarted: false,
-    hostId: null,
-    phase: 'waiting', // waiting, bidding, playing, trick_winner_display, round_complete, game_complete
-    round: 1,
-    currentPlayer: 0,
-    biddingStartPlayer: 0,
-    roundStartPlayer: 0, // Player who starts bidding AND plays first card of FIRST TRICK only
-    trump: null,
-    dynamicTrump: null,
-    currentTrick: [],
-    leadSuit: null,
-    playerHands: {},
-    scores: {},
-    bids: {},
-    tricksWon: {},
-    trickHistory: [],
-    trickWinnerIndex: null,
-    trickCountdown: 0,
-    chatMessages: [],
-    dealing: false,
-    completingTrick: false,
-    completingRound: false
-};
-
-// Connected clients
-const clients = new Map();
-
-// Create HTTP server
+// Create HTTP server with health check endpoint for Render
 const server = http.createServer((req, res) => {
+    // Health check endpoint for Render
+    if (req.url === '/health' || req.url === '/healthz') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ 
+            status: 'ok',
+            players: gameState.players.length,
+            gameStarted: gameState.gameStarted,
+            uptime: process.uptime()
+        }));
+        return;
+    }
+    
+    // Serve client
     if (req.url === '/' || req.url === '/index.html') {
         fs.readFile(path.join(__dirname, 'client.html'), (err, data) => {
             if (err) {
@@ -165,24 +179,55 @@ const server = http.createServer((req, res) => {
     }
 });
 
-// Create WebSocket server
-const wss = new WebSocket.Server({ server });
+// Create WebSocket server with enhanced configuration
+const wss = new WebSocket.Server({ 
+    server,
+    clientTracking: true,
+    perMessageDeflate: false, // Disable compression for better performance
+    maxPayload: 100 * 1024 // 100KB max message size
+});
 
-console.log('🚀 King Chu Bridge Server Starting...');
-console.log(`📡 Server will run on: http://localhost:${PORT}`);
-console.log(`🌐 Other players can join via: http://[YOUR_IP]:${PORT}`);
-console.log(`👥 Maximum players: ${MAX_PLAYERS}`);
-console.log('🎮 First player to join becomes the host');
+console.log('Starting King Chu Bridge Server (Render-optimized)...');
 
-wss.on('connection', (ws) => {
-    console.log('👤 New client connected');
+// WebSocket connection handling with enhanced stability
+wss.on('connection', (ws, req) => {
+    console.log('New client connected from:', req.socket.remoteAddress);
+    
+    // Setup connection metadata
+    ws.isAlive = true;
+    ws.lastActivity = Date.now();
+    ws.missedPings = 0;
+    
+    // Enhanced pong handler
+    ws.on('pong', () => {
+        ws.isAlive = true;
+        ws.missedPings = 0;
+        ws.lastActivity = Date.now();
+        
+        if (ws.playerId) {
+            clientLastSeen.set(ws.playerId, Date.now());
+        }
+    });
     
     ws.on('message', (message) => {
         try {
+            ws.lastActivity = Date.now();
+            
+            if (ws.playerId) {
+                clientLastSeen.set(ws.playerId, Date.now());
+            }
+            
             const data = JSON.parse(message);
+            
+            // Handle heartbeat messages
+            if (data.type === 'heartbeat') {
+                ws.send(JSON.stringify({ type: 'heartbeat_ack', timestamp: Date.now() }));
+                return;
+            }
+            
             handleMessage(ws, data);
         } catch (error) {
-            console.error('❌ Invalid message:', error);
+            console.error('Invalid message:', error);
             ws.send(JSON.stringify({
                 type: 'error',
                 message: 'Invalid message format'
@@ -190,22 +235,87 @@ wss.on('connection', (ws) => {
         }
     });
     
-    ws.on('close', () => {
-        handleDisconnect(ws);
+    ws.on('close', (code, reason) => {
+        console.log(`Client disconnected: ${code} - ${reason}`);
+        handleDisconnect(ws, false);
     });
     
     ws.on('error', (error) => {
-        console.error('❌ WebSocket error:', error);
-        handleDisconnect(ws);
+        console.error('WebSocket error:', error.message);
+        handleDisconnect(ws, false);
     });
 });
 
+// Enhanced keep-alive with multiple strategies
+const pingInterval = setInterval(() => {
+    const now = Date.now();
+    
+    wss.clients.forEach((ws) => {
+        // Check if connection is stale
+        const timeSinceActivity = now - ws.lastActivity;
+        
+        if (timeSinceActivity > CLIENT_TIMEOUT) {
+            console.log('Client timed out - terminating');
+            ws.terminate();
+            return;
+        }
+        
+        if (ws.isAlive === false) {
+            ws.missedPings++;
+            console.log(`Client missed ping (${ws.missedPings})`);
+            
+            // Terminate after 3 missed pings
+            if (ws.missedPings >= 3) {
+                console.log('Too many missed pings - terminating');
+                ws.terminate();
+                return;
+            }
+        }
+        
+        ws.isAlive = false;
+        
+        try {
+            ws.ping();
+        } catch (error) {
+            console.error('Error sending ping:', error.message);
+        }
+    });
+}, PING_INTERVAL);
+
+// Additional stale connection checker
+const staleCheckInterval = setInterval(() => {
+    const now = Date.now();
+    
+    clientLastSeen.forEach((lastSeen, playerId) => {
+        if (now - lastSeen > CLIENT_TIMEOUT * 2) {
+            console.log(`Player ${playerId} connection appears stale`);
+            const ws = clients.get(playerId);
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                try {
+                    ws.send(JSON.stringify({ type: 'ping_check' }));
+                } catch (error) {
+                    console.error('Error sending ping check:', error.message);
+                }
+            }
+        }
+    });
+}, 30000); // Check every 30 seconds
+
+wss.on('close', () => {
+    clearInterval(pingInterval);
+    clearInterval(staleCheckInterval);
+});
+
 function handleMessage(ws, data) {
-    console.log(`📨 Received: ${data.type} from ${data.playerName || ws.playerId || 'unknown'}`);
+    console.log(`Received: ${data.type}`);
     
     switch (data.type) {
         case 'join':
             handlePlayerJoin(ws, data);
+            break;
+            
+        case 'reconnect':
+            handlePlayerReconnect(ws, data);
             break;
             
         case 'start_game':
@@ -270,24 +380,119 @@ function handlePlayerJoin(ws, data) {
     
     if (gameState.players.length === 0) {
         gameState.hostId = playerId;
-        console.log(`👑 ${playerName} is now the host`);
+        console.log(`${playerName} is now the host`);
     }
     
     gameState.players.push(player);
     clients.set(playerId, ws);
+    clientLastSeen.set(playerId, Date.now());
     ws.playerId = playerId;
     
-    console.log(`✅ ${playerName} joined as player ${player.index + 1} (${gameState.players.length}/${MAX_PLAYERS})`);
+    console.log(`${playerName} joined as player ${player.index + 1}`);
     
     ws.send(JSON.stringify({
         type: 'join_success',
         playerId: playerId,
         playerIndex: player.index,
-        isHost: player.isHost
+        isHost: player.isHost,
+        serverTime: Date.now()
     }));
     
     broadcastGameState();
     broadcastChat('system', `${playerName} joined the game! (${gameState.players.length}/${MAX_PLAYERS})`);
+}
+
+function handlePlayerReconnect(ws, data) {
+    const playerId = data.playerId;
+    
+    if (!playerId) {
+        ws.send(JSON.stringify({ type: 'error', message: 'Invalid reconnection attempt' }));
+        return;
+    }
+    
+    const player = gameState.players.find(p => p.id === playerId);
+    if (!player) {
+        ws.send(JSON.stringify({ type: 'error', message: 'Player not found - please join as new player' }));
+        return;
+    }
+    
+    // Clear disconnect timeout
+    if (disconnectedPlayers.has(playerId)) {
+        clearTimeout(disconnectedPlayers.get(playerId));
+        disconnectedPlayers.delete(playerId);
+    }
+    
+    // Close old connection if it exists
+    const oldWs = clients.get(playerId);
+    if (oldWs && oldWs !== ws && oldWs.readyState === WebSocket.OPEN) {
+        try {
+            oldWs.close(1000, 'Reconnected from another session');
+        } catch (error) {
+            console.error('Error closing old connection:', error.message);
+        }
+    }
+    
+    // Reconnect player
+    player.connected = true;
+    clients.set(playerId, ws);
+    clientLastSeen.set(playerId, Date.now());
+    ws.playerId = playerId;
+    
+    console.log(`${player.name} reconnected`);
+    
+    ws.send(JSON.stringify({
+        type: 'reconnect_success',
+        playerId: playerId,
+        playerIndex: player.index,
+        isHost: player.isHost,
+        serverTime: Date.now()
+    }));
+    
+    broadcastGameState();
+    broadcastChat('system', `${player.name} reconnected`);
+}
+
+function handleDisconnect(ws, permanent = false) {
+    if (!ws.playerId) return;
+    
+    const player = gameState.players.find(p => p.id === ws.playerId);
+    if (!player) return;
+    
+    console.log(`${player.name} disconnected ${permanent ? '(permanent)' : '(temporary)'}`);
+    
+    player.connected = false;
+    clients.delete(ws.playerId);
+    
+    if (permanent || !gameState.gameStarted) {
+        // Remove player
+        clientLastSeen.delete(ws.playerId);
+        gameState.players = gameState.players.filter(p => p.id !== ws.playerId);
+        
+        if (player.isHost && gameState.players.length > 0) {
+            gameState.players[0].isHost = true;
+            gameState.hostId = gameState.players[0].id;
+        }
+        
+        gameState.players.forEach((p, index) => { p.index = index; });
+        
+        broadcastChat('system', `${player.name} left the game. (${gameState.players.length}/${MAX_PLAYERS})`);
+        broadcastGameState();
+    } else {
+        // Allow reconnection
+        broadcastChat('system', `${player.name} disconnected. Waiting for reconnection...`);
+        
+        const timeout = setTimeout(() => {
+            console.log(`${player.name} reconnection timeout - ending game`);
+            disconnectedPlayers.delete(ws.playerId);
+            clientLastSeen.delete(ws.playerId);
+            gameState.phase = 'ended';
+            broadcastChat('system', `Game ended - ${player.name} did not reconnect`);
+            setTimeout(() => resetGame(), 5000);
+        }, RECONNECT_TIMEOUT);
+        
+        disconnectedPlayers.set(ws.playerId, timeout);
+        broadcastGameState();
+    }
 }
 
 function handleStartGame(ws) {
@@ -299,12 +504,7 @@ function handleStartGame(ws) {
     }
     
     if (gameState.players.length < MAX_PLAYERS) {
-        ws.send(JSON.stringify({ type: 'error', message: `Need ${MAX_PLAYERS} players to start (currently ${gameState.players.length})` }));
-        return;
-    }
-    
-    if (gameState.gameStarted) {
-        ws.send(JSON.stringify({ type: 'error', message: 'Game already started' }));
+        ws.send(JSON.stringify({ type: 'error', message: `Need ${MAX_PLAYERS} players to start` }));
         return;
     }
     
@@ -315,36 +515,11 @@ function initializeGame() {
     gameState.gameStarted = true;
     gameState.round = 1;
     
-    // More robust random selection with multiple attempts if needed
-    let attempts = 0;
-    let selectedPlayerIndex;
-    
-    do {
-        const randomValue = Math.random();
-        selectedPlayerIndex = Math.floor(randomValue * 4);
-        attempts++;
-        
-        console.log(`🎲 Random attempt ${attempts}:`);
-        console.log(`   Math.random(): ${randomValue}`);
-        console.log(`   Result: ${selectedPlayerIndex}`);
-        
-        // Force different result if we keep getting 0 (shouldn't be necessary, but just in case)
-        if (attempts > 1 && selectedPlayerIndex === 0) {
-            selectedPlayerIndex = Date.now() % 4; // Use timestamp as fallback
-            console.log(`   🔄 Fallback to timestamp method: ${selectedPlayerIndex}`);
-            break;
-        }
-    } while (attempts < 2); // Only try twice max
-    
+    const selectedPlayerIndex = Math.floor(Math.random() * 4);
     gameState.roundStartPlayer = selectedPlayerIndex;
     gameState.biddingStartPlayer = gameState.roundStartPlayer;
     gameState.currentPlayer = gameState.roundStartPlayer;
     
-    // Additional verification
-    const selectedPlayer = gameState.players[gameState.roundStartPlayer];
-    console.log(`🎯 Selected first bidder: Player ${gameState.roundStartPlayer} (${selectedPlayer.name})`);
-    
-    // Initialize player data
     gameState.players.forEach(player => {
         gameState.scores[player.id] = 0;
         gameState.bids[player.id] = null;
@@ -352,20 +527,18 @@ function initializeGame() {
         gameState.playerHands[player.id] = [];
     });
     
-    console.log('🎮 Game initialized - dealing first round');
+    console.log('Game initialized - dealing first round');
     dealCards();
     
-    broadcastChat('system', '🎮 Game started! Good luck everyone!');
+    broadcastChat('system', 'Game started! Good luck everyone!');
 }
-
 
 function dealCards() {
     if (gameState.dealing) return;
     gameState.dealing = true;
     
-    console.log(`🎴 Dealing round ${gameState.round}`);
+    console.log(`Dealing round ${gameState.round}`);
     
-    // Clear previous round data
     gameState.currentTrick = [];
     gameState.leadSuit = null;
     gameState.dynamicTrump = null;
@@ -378,7 +551,6 @@ function dealCards() {
         gameState.tricksWon[player.id] = 0;
     });
     
-    // Deal cards
     const deck = CARD_SYSTEM.createDeck();
     const cardsPerPlayer = gameState.round;
     
@@ -394,10 +566,9 @@ function dealCards() {
         });
     }
     
-    // Set trump
     if (gameState.round === 13) {
         gameState.trump = null;
-        broadcastChat('system', '🌟 Round 13: Dynamic trump - changes each trick!');
+        broadcastChat('system', 'Round 13: Dynamic trump!');
     } else if (deck.length > 0) {
         gameState.trump = deck[0].suit;
         broadcastChat('system', `Trump suit: ${gameState.trump}`);
@@ -406,14 +577,9 @@ function dealCards() {
         broadcastChat('system', `Trump suit: ${gameState.trump}`);
     }
     
-    // Start bidding - ensure currentPlayer is set to roundStartPlayer
     gameState.phase = 'bidding';
     gameState.currentPlayer = gameState.roundStartPlayer;
     gameState.dealing = false;
-    
-    const firstBidder = gameState.players[gameState.roundStartPlayer].name;
-    const playerLetter = String.fromCharCode(65 + gameState.roundStartPlayer); // A=65, B=66, C=67, D=68
-    broadcastChat('system', `🎴 Round ${gameState.round} - Player ${playerLetter} (${firstBidder}) bids first and will lead the first trick!`);
     
     broadcastGameState();
 }
@@ -437,45 +603,28 @@ function handleBid(ws, data) {
         return;
     }
     
-    // Check forbidden bid
     const currentBids = gameState.players.map(p => gameState.bids[p.id]);
     const forbiddenBid = GAME_RULES.getForbiddenBid(currentBids, gameState.round);
     if (bid === forbiddenBid && forbiddenBid !== -1) {
-        ws.send(JSON.stringify({ type: 'error', message: `Cannot bid ${bid} - total would equal ${gameState.round} cards!` }));
-        return;
-    }
-    
-    if (gameState.bids[player.id] !== null) {
-        ws.send(JSON.stringify({ type: 'error', message: 'You have already placed your bid!' }));
+        ws.send(JSON.stringify({ type: 'error', message: `Cannot bid ${bid}!` }));
         return;
     }
     
     gameState.bids[player.id] = bid;
-    broadcastChat('system', `${player.name} bids ${bid} trick${bid !== 1 ? 's' : ''}`);
+    broadcastChat('system', `${player.name} bids ${bid}`);
     
-    const totalBids = Object.values(gameState.bids).filter(b => b !== null && b !== undefined).length;
+    const totalBids = Object.values(gameState.bids).filter(b => b !== null).length;
     
     if (totalBids >= 4) {
-        // All bids complete - move to playing phase
         gameState.phase = 'playing';
-        // IMPORTANT: Set current player to the round start player for FIRST TRICK only
         gameState.currentPlayer = gameState.roundStartPlayer;
-        
-        const leader = gameState.players[gameState.roundStartPlayer].name;
-        const playerLetter = String.fromCharCode(65 + gameState.roundStartPlayer);
-        broadcastChat('system', `All bids complete! Player ${playerLetter} (${leader}) leads the first trick.`);
-        
-        if (gameState.round === 13) {
-            broadcastChat('system', '🌟 Trump changes each trick to the suit of the first card!');
-        }
+        broadcastChat('system', 'All bids complete!');
     } else {
         let nextPlayerIndex = (gameState.currentPlayer + 1) % 4;
         while (gameState.bids[gameState.players[nextPlayerIndex].id] !== null) {
             nextPlayerIndex = (nextPlayerIndex + 1) % 4;
         }
         gameState.currentPlayer = nextPlayerIndex;
-        const nextPlayerName = gameState.players[nextPlayerIndex].name;
-        broadcastChat('system', `${nextPlayerName}'s turn to bid...`);
     }
     
     broadcastGameState();
@@ -485,12 +634,7 @@ function handlePlayCard(ws, data) {
     const player = gameState.players.find(p => p.id === ws.playerId);
     
     if (!player || gameState.currentPlayer !== player.index) {
-        ws.send(JSON.stringify({ type: 'error', message: 'Not your turn to play!' }));
-        return;
-    }
-    
-    if (gameState.phase !== 'playing') {
-        ws.send(JSON.stringify({ type: 'error', message: 'Not in playing phase!' }));
+        ws.send(JSON.stringify({ type: 'error', message: 'Not your turn!' }));
         return;
     }
     
@@ -498,16 +642,14 @@ function handlePlayCard(ws, data) {
     const playerHand = gameState.playerHands[player.id];
     
     if (!GAME_RULES.isCardPlayable(card, playerHand, gameState.leadSuit)) {
-        ws.send(JSON.stringify({ type: 'error', message: 'Cannot play this card - must follow suit if possible!' }));
+        ws.send(JSON.stringify({ type: 'error', message: 'Cannot play this card!' }));
         return;
     }
     
-    // Remove card from hand
     gameState.playerHands[player.id] = playerHand.filter(c => 
         !(c.suit === card.suit && c.value === card.value)
     );
     
-    // Add to trick
     gameState.currentTrick.push({
         card: card,
         playerId: player.id,
@@ -515,7 +657,6 @@ function handlePlayCard(ws, data) {
         playerIndex: player.index
     });
     
-    // Set lead suit for first card of trick
     if (gameState.currentTrick.length === 1) {
         gameState.leadSuit = card.suit;
         if (gameState.round === 13) {
@@ -529,15 +670,13 @@ function handlePlayCard(ws, data) {
         setTimeout(() => completeTrick(), 100);
     } else {
         gameState.currentPlayer = (gameState.currentPlayer + 1) % 4;
-        const nextPlayerName = gameState.players[gameState.currentPlayer].name;
-        broadcastChat('system', `${nextPlayerName}'s turn to play...`);
     }
     
     broadcastGameState();
 }
 
 function completeTrick() {
-    if (gameState.completingTrick || gameState.currentTrick.length < 4) return;
+    if (gameState.completingTrick) return;
     gameState.completingTrick = true;
     
     const trump = gameState.dynamicTrump || gameState.trump;
@@ -548,18 +687,9 @@ function completeTrick() {
     gameState.phase = 'trick_winner_display';
     gameState.trickCountdown = 3;
     
-    if (!gameState.trickHistory) gameState.trickHistory = [];
-    gameState.trickHistory.push({
-        cards: [...gameState.currentTrick],
-        winner: winner,
-        leadSuit: gameState.leadSuit,
-        trump: trump
-    });
-    
-    broadcastChat('system', `${winner.playerName} wins the trick! 🏆`);
+    broadcastChat('system', `${winner.playerName} wins the trick!`);
     broadcastGameState();
     
-    // Start countdown
     startTrickCountdown(winner);
 }
 
@@ -584,10 +714,8 @@ function clearTrick(winner) {
     gameState.trickCountdown = 0;
     gameState.completingTrick = false;
     gameState.phase = 'playing';
-    // Winner of previous trick leads the next trick (normal bridge rule)
     gameState.currentPlayer = winner.playerIndex;
     
-    // Check if round complete
     const allHandsEmpty = gameState.players.every(player => 
         gameState.playerHands[player.id].length === 0
     );
@@ -595,8 +723,6 @@ function clearTrick(winner) {
     if (allHandsEmpty) {
         completeRound();
     } else {
-        const nextLeader = gameState.players[gameState.currentPlayer].name;
-        broadcastChat('system', `${nextLeader} leads the next trick!`);
         broadcastGameState();
     }
 }
@@ -607,35 +733,14 @@ function completeRound() {
     
     gameState.phase = 'round_complete';
     
-    // Calculate scores
-    const roundScores = {};
     gameState.players.forEach(player => {
         const bid = gameState.bids[player.id] || 0;
         const tricks = gameState.tricksWon[player.id] || 0;
         const roundScore = GAME_RULES.calculateScore(bid, tricks);
-        roundScores[player.id] = roundScore;
-        
-        const oldScore = gameState.scores[player.id] || 0;
-        gameState.scores[player.id] = oldScore + roundScore;
+        gameState.scores[player.id] = (gameState.scores[player.id] || 0) + roundScore;
     });
     
-    // Broadcast results
-    let resultMessage = `📊 Round ${gameState.round} Complete`;
-    const sortedPlayers = [...gameState.players].sort((a, b) => roundScores[b.id] - roundScores[a.id]);
-    
-    sortedPlayers.forEach(player => {
-        const bid = gameState.bids[player.id] || 0;
-        const tricks = gameState.tricksWon[player.id] || 0;
-        const roundScore = roundScores[player.id];
-        const totalScore = gameState.scores[player.id];
-        
-        const bidStatus = bid === tricks ? '✅' : '❌';
-        const scoreSymbol = roundScore >= 0 ? '+' : '';
-        
-        resultMessage += `\n${bidStatus} ${player.name}: ${scoreSymbol}${roundScore} pts (Total: ${totalScore})`;
-    });
-    
-    broadcastChat('system', resultMessage);
+    broadcastChat('system', `Round ${gameState.round} complete!`);
     broadcastGameState();
     
     if (gameState.round >= 13) {
@@ -643,7 +748,6 @@ function completeRound() {
     } else {
         setTimeout(() => {
             gameState.round++;
-            // FIXED: Continue rotation from previous round instead of resetting
             gameState.roundStartPlayer = (gameState.roundStartPlayer + 1) % 4;
             gameState.biddingStartPlayer = gameState.roundStartPlayer;
             gameState.completingRound = false;
@@ -658,27 +762,12 @@ function completeGame() {
     const maxScore = Math.max(...Object.values(gameState.scores));
     const winners = gameState.players.filter(player => gameState.scores[player.id] === maxScore);
     
-    let winnerMessage;
     if (winners.length === 1) {
-        winnerMessage = `🏆 ${winners[0].name} wins with ${maxScore} points!`;
+        broadcastChat('system', `${winners[0].name} wins with ${maxScore} points!`);
     } else {
         const winnerNames = winners.map(w => w.name).join(' and ');
-        winnerMessage = `🏆 Tie between ${winnerNames} with ${maxScore} points!`;
+        broadcastChat('system', `Tie between ${winnerNames} with ${maxScore} points!`);
     }
-    
-    // Final scores
-    const sortedPlayers = gameState.players.sort((a, b) => gameState.scores[b.id] - gameState.scores[a.id]);
-    let finalMessage = `🏅 FINAL RANKINGS:\n`;
-    sortedPlayers.forEach((player, index) => {
-        const medal = index === 0 ? '🥇' : index === 1 ? '🥈' : index === 2 ? '🥉' : '4️⃣';
-        const rank = index + 1;
-        const score = gameState.scores[player.id];
-        finalMessage += `${medal} #${rank}: ${player.name} - ${score} points\n`;
-    });
-    
-    broadcastChat('system', winnerMessage);
-    broadcastChat('system', finalMessage);
-    broadcastChat('system', '🎮 Thanks for playing King Chu Bridge!');
     
     broadcastGameState();
 }
@@ -698,37 +787,6 @@ function handleEmoji(ws, data) {
     if (!player) return;
     
     broadcastChat('player', `${player.name}: ${data.emoji}`);
-}
-
-function handleDisconnect(ws) {
-    if (!ws.playerId) return;
-    
-    const player = gameState.players.find(p => p.id === ws.playerId);
-    if (!player) return;
-    
-    console.log(`👋 ${player.name} disconnected`);
-    
-    if (gameState.gameStarted) {
-        gameState.phase = 'ended';
-        broadcastChat('system', `❌ ${player.name} disconnected. Game ended.`);
-        broadcastGameState();
-        
-        setTimeout(() => resetGame(), 5000);
-    } else {
-        gameState.players = gameState.players.filter(p => p.id !== ws.playerId);
-        
-        if (player.isHost && gameState.players.length > 0) {
-            gameState.players[0].isHost = true;
-            gameState.hostId = gameState.players[0].id;
-        }
-        
-        gameState.players.forEach((p, index) => { p.index = index; });
-        
-        broadcastChat('system', `${player.name} left the game. (${gameState.players.length}/${MAX_PLAYERS})`);
-        broadcastGameState();
-    }
-    
-    clients.delete(ws.playerId);
 }
 
 function broadcastGameState() {
@@ -751,29 +809,24 @@ function broadcastGameState() {
             trickWinnerIndex: gameState.trickWinnerIndex,
             trickCountdown: gameState.trickCountdown,
             playerCount: gameState.players.length
-        }
+        },
+        serverTime: Date.now()
     });
     
     clients.forEach((ws, playerId) => {
         if (ws.readyState === WebSocket.OPEN) {
-            // Send personalized hand data
-            const personalizedMessage = JSON.parse(message);
-            personalizedMessage.myHand = gameState.playerHands[playerId] || [];
-            ws.send(JSON.stringify(personalizedMessage));
+            try {
+                const personalizedMessage = JSON.parse(message);
+                personalizedMessage.myHand = gameState.playerHands[playerId] || [];
+                ws.send(JSON.stringify(personalizedMessage));
+            } catch (error) {
+                console.error(`Error sending to player ${playerId}:`, error.message);
+            }
         }
     });
 }
 
 function broadcastChat(type, message) {
-    const chatMessage = {
-        type: type,
-        message: message,
-        timestamp: Date.now()
-    };
-    
-    if (!gameState.chatMessages) gameState.chatMessages = [];
-    gameState.chatMessages.push(chatMessage);
-    
     const broadcastMessage = JSON.stringify({
         type: 'chat',
         messageType: type,
@@ -781,17 +834,25 @@ function broadcastChat(type, message) {
         timestamp: Date.now()
     });
     
-    console.log(`💬 ${type}: ${message}`);
+    console.log(`${type}: ${message}`);
     
-    clients.forEach((ws, playerId) => {
+    clients.forEach((ws) => {
         if (ws.readyState === WebSocket.OPEN) {
-            ws.send(broadcastMessage);
+            try {
+                ws.send(broadcastMessage);
+            } catch (error) {
+                console.error('Error broadcasting chat:', error.message);
+            }
         }
     });
 }
 
 function resetGame() {
-    console.log('🔄 Resetting game...');
+    console.log('Resetting game...');
+    
+    disconnectedPlayers.forEach(timeout => clearTimeout(timeout));
+    disconnectedPlayers.clear();
+    clientLastSeen.clear();
     
     gameState = {
         players: [],
@@ -826,18 +887,64 @@ function generatePlayerId() {
     return 'player_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
 }
 
-// Start server
-server.listen(PORT, () => {
-    console.log('\n🎯 King Chu Bridge Server Running!');
-    console.log(`🌐 Local access: http://localhost:${PORT}`);
-    console.log(`🌐 Network access: http://[YOUR_IP]:${PORT}`);
-    console.log('\n🎮 Ready for players!');
-});
-
-process.on('SIGINT', () => {
-    console.log('\n🛑 Shutting down server...');
+// Graceful shutdown handler
+function gracefulShutdown() {
+    console.log('\nShutting down server gracefully...');
+    
+    clearInterval(pingInterval);
+    clearInterval(staleCheckInterval);
+    
+    // Notify all clients
+    const shutdownMessage = JSON.stringify({
+        type: 'server_shutdown',
+        message: 'Server is restarting. Please reconnect in a moment.'
+    });
+    
+    wss.clients.forEach((ws) => {
+        if (ws.readyState === WebSocket.OPEN) {
+            try {
+                ws.send(shutdownMessage);
+                ws.close(1001, 'Server restart');
+            } catch (error) {
+                console.error('Error notifying client:', error.message);
+            }
+        }
+    });
+    
+    // Close server
     server.close(() => {
-        console.log('✅ Server closed');
+        console.log('Server closed');
         process.exit(0);
     });
+    
+    // Force exit after 10 seconds
+    setTimeout(() => {
+        console.error('Forced shutdown after timeout');
+        process.exit(1);
+    }, 10000);
+}
+
+server.listen(PORT, '0.0.0.0', () => {
+    console.log(`\n===========================================`);
+    console.log(`King Chu Bridge Server (Render-Optimized)`);
+    console.log(`===========================================`);
+    console.log(`Port: ${PORT}`);
+    console.log(`Ping Interval: ${PING_INTERVAL}ms`);
+    console.log(`Client Timeout: ${CLIENT_TIMEOUT}ms`);
+    console.log(`Reconnect Grace: ${RECONNECT_TIMEOUT}ms`);
+    console.log(`Health Check: /health`);
+    console.log(`===========================================\n`);
+});
+
+// Handle process signals for graceful shutdown
+process.on('SIGTERM', gracefulShutdown);
+process.on('SIGINT', gracefulShutdown);
+
+// Handle uncaught errors
+process.on('uncaughtException', (error) => {
+    console.error('Uncaught Exception:', error);
+});
+
+process.on('unhandledRejection', (reason, promise) => {
+    console.error('Unhandled Rejection at:', promise, 'reason:', reason);
 });
